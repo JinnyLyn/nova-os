@@ -1,0 +1,228 @@
+% !TEX program = xelatex
+\documentclass[conference,12pt,letterpaper]{IEEEtran}
+\usepackage{kotex}
+\usepackage{fontspec}
+\setmainfont{TeX Gyre Termes}
+\setsansfont{TeX Gyre Heros}
+\setmainhangulfont{NanumMyeongjo}
+\setsanshangulfont{NanumGothic}
+\setmonohangulfont{NanumGothic}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={NOVA-OS: 운영체제 제어 평면에서의 정책 게이트 기반 보안 자가 치유},
+            pdfauthor={노진서}}
+
+\begin{document}
+
+\title{운영체제 제어 평면에서의 정책 게이트 기반 보안 자가 치유:\\
+NOVA-OS 접근\\
+{\large 연구 제안서}}
+
+\author{\IEEEauthorblockN{노진서}
+\IEEEauthorblockA{부산외국어대학교 스마트융합보안학과}}
+
+\maketitle
+
+\begin{abstract}
+최신 운영체제의 보안은 사람 운영자에게 의존한다. 패치는 호스트에서 침해 징후가 이미 관측되는지와 무관하게 일정에 따라 수행되며, 사고 대응은 경고(alert)마다 분석가의 주의를 요구한다. 본 제안서는 이 루프를 무개입(zero-interaction)으로 닫는 주류 리눅스 기반 제어 평면 NOVA-OS를 제안한다. 커널 로그와 장치 이벤트는 센티넬(sentinel)에 유입되어 인시던트를 발생시키고, 플래너(planner)는 최초 관측 시에만 대규모 언어 모델(LLM)을 호출하며 재발 인시던트는 기억된 사례를 재생(replay)한다. 모델은 패키지 인벤토리와 CVE 인텔리전스(cvelistV5, OSV, CISA KEV, EPSS)를 증상 텍스트와 상관 분석하여 신뢰도가 첨부된 유형화된(type) 대응 동작을 제안한다. 정책 게이트는 동작 허용 목록(allowlist), 종류별 신뢰도 하한선, 가역성 계층, 부팅별 예산을 강제한 뒤 스냅샷 우선 실행자가 동작을 수행한다. 해결된 모든 인시던트는 감사 가능한 사례 메모리로 남는다. 치유 루프 자체가 공격 표면이므로, 본 제안은 자율 대응의 위협 모델을 추가로 기여한다. 즉 공격자가 제어하는 로그 텍스트를 통한 간접 프롬프트 삽입(prompt injection)과 재생 대상인 사례 메모리 오염(memory poisoning)이며, 이에 대한 방어---입력 살균(sanitization), 재생 동작의 의무적 재게이트, 매개변수 재바인딩, 컨텍스트 격리, 추가 전용(append-only) 장부---를 동작하는 시뮬레이션 프로토타입으로 검증한다. 예비 실험에서 프로토타입은 수리 및 보안 시나리오 전체에 걸쳐 11건 중 10건의 인시던트를 자율적으로 해결하고, 제로데이 1건을 사용자에게 에스컬레이션하며, 공격 주소를 차단하고, 알려진 CVE를 상관 분석하여 패치했고, 사용자 개입은 0회였다. 마지막으로 실제 취약점 피드, 실운용급 LLM, 실시스템 평가, 적응적 공격 평가로 설계를 강화하는 연구 계획을 제시한다.
+\end{abstract}
+
+\begin{IEEEkeywords}
+자가 치유 시스템, 운영체제 보안, LLM 에이전트, CVE 분석, 프롬프트 삽입, 메모리 오염, 침입 대응
+\end{IEEEkeywords}
+
+\section{서론}
+방어의 경제학은 비대칭적이다. 공격자는 새로 공개된 취약점을 며칠 안에 무기화하는 반면, 플릿(fleet) 단위 패칭은 개별 호스트가 실제로 침해 당하는지와 무관하게 주 또는 월 단위 주기로 진행된다. 실무 도구들은 이 문제를 인지하지만 부분적으로만 다룬다. 취약점 스캐너는 정기 스캔에서 설치된 소프트웨어를 CVE 피드와 대조할 뿐\cite{cvebintool,grype,trivy,osv}이고, 자동 패치 에이전트는 벤더 캘린더에 따라 갱신을 배포한다\cite{autopatch,unattended}. 실증 연구는 패치 자동화가 ``언제, 그리고 변경이 안전한지'' 판단할 능력이 없기에 부분적으로만 자동화된다고 지적한다\cite{dissanayake22}. 이 기제 어느 것도 증상(symptom)에 의해 트리거되지 않으며, 기계가 실제로 겪는 상황을 추론하지 않는다.
+
+대규모 언어 모델은 이 방정식의 진단 측면을 바꾼다. 최근 결과는 LLM이 로그를 파싱·요약할 수 있음\cite{qilogpt23,hanlogpt23,guologbert21,jianglilac24}과 취약점 보고서를 분류(triage)할 수 있음\cite{torkamani25,ghoshcvellm24}을 보여주지만, 동시에 감독 없이는 신뢰할 수 없음을 똑같이 보여준다. 제로샷 취약점 수리는 기능을 빈번히 손상시키며\cite{pearce23}, LLM은 취약점을 신뢰성 있게 식별·추론하지 못한다\cite{ullah24}. 보안 공동체는 자동 대응을 오래 연구해 왔다---자율 컴퓨팅 비전\cite{kephart03}과 자가 치유 조사\cite{ghoshselfhealing07,psaier11}에서 ADEPTS 같은 비용 민감형 침입 대응 시스템\cite{foo05,toth02,stakhanova07}까지---그러나 LLM 이전 시스템은 고정된 대응 집합에서 선택했을 뿐 새로운 증상을 해석하지 못했다. 최근 LLM 기반 에이전트는 SOC 경고를 분류하고\cite{tsegai26} 대응 플레이북을 오케스트레이션하지만\cite{pantelopoulos25}, 판단과 보고서를 출력할 뿐 호스트 자체에서 제한적이고 가역적인 동작을 실행하지 않는다.
+
+본 제안은 종합을 주장한다. 라이브 증상과 취약점 인텔리전스의 의미론적 상관 분석이라는 LLM이 잘하는 일을 위해 루프 안에 LLM을 유지하되, 모델이 틀리는 날을 상정하고 설계된 제어 평면에 그 출력을 묶는 것이다. 우리는 주류 리눅스용 무개입 자가 치유 제어 평면 NOVA-OS와 그 보안 운영 확장을 제시한다.
+
+본 제안의 기여는 다음과 같다.
+\begin{itemize}
+\item \textbf{C1 --- 아키텍처.} 라이브 커널 이벤트 스트림과 CVE 피드, 패키지 인벤토리를 융합하여 LLM 진단을 유형화되고 감사 가능한 대응 동작으로 연결하는 보안 자가 치유 제어 평면(제~\ref{sec:arch}--\ref{sec:security}절).
+\item \textbf{C2 --- 정책 게이트 기반 단계적 자율성.} LLM을 신뢰할 수 없는 제안자로 취급하는 정책 계층: 동작 허용 목록, 종류별 신뢰도 하한선, 가역성 계층, 인시던트별·부팅별 예산, 그리고 안전하게 수행할 수 없는 모든 것에 대한 의무적 사용자 에스컬레이션 경로(제~\ref{sec:security}절).
+\item \textbf{C3 --- 치유 루프의 위협 모델.} 자가 치유 메커니즘 자체를 공격 표면으로 명시적으로 다룬다: 공격자 제어 로그 텍스트를 통한 간접 프롬프트 삽입과 플래너가 재생하는 사례 메모리의 오염, 그리고 적대적 테스트로 검증된 방어(제~\ref{sec:threat}절).
+\item \textbf{C4 --- 프로토타입과 계획.} 적대적 테스트 집합을 갖춘 동작하는 시뮬레이션 프로토타입, 그리고 실시스템·적응적 공격 평가로 이어지는 단계적 연구 계획(제~\ref{sec:eval}--\ref{sec:plan}절).
+\end{itemize}
+
+\section{배경 및 관련 연구}
+\subsection{로그와 취약점 분석을 위한 LLM}
+LogBERT와 두 가지 LogGPT 변형은 학습된 모델이 로그 이상을 탐지함을 확립했고\cite{guologbert21,qilogpt23,hanlogpt23}, LILAC은 LLM이 문맥 학습으로 로그를 파싱함을 보였다\cite{jianglilac24}. 취약점 측면에서 LLM은 보고서를 분류하고\cite{torkamani25} 산업 환경에서 취약점을 평가하며\cite{ghoshcvellm24}, 통제된 연구는 그 신뢰성 부족을 드러낸다\cite{ullah24,pearce23}. 이 연구는 모두 라벨이나 요약에서 멈춘다. 호스트에서 동작하는 것은 없다.
+
+\subsection{스캐닝과 자동 패칭}
+스캐너(cve-bin-tool, grype, trivy, OSV)는 정적 스캔으로 설치된 아티팩트에 CVE를 연결한다\cite{cvebintool,grype,trivy,osv}. 자동 패칭은 판단 없이 벤더 일정에 따라 배포한다\cite{autopatch,unattended,dissanayake22}. 어느 스트림도 실행 시점 증상에 조건화되지 않으며, 동작 단위 신뢰도를 자체 산출하지 않는다.
+
+\subsection{자가 치유, 침입 대응, 자율 방어}
+자율 MAPE-K 계열\cite{kephart03,ghoshselfhealing07,psaier11}과 침입 대응 시스템\cite{foo05,toth02,stakhanova07}은 고정된 대응 클래스와 비용 모델을 갖는 루프 기반 치유를 확립했다. DARPA의 Cyber Grand Challenge와 그 후속 AIxCC는 격리된 바이너리에 대한 완전 자율적 취약점 발견·패칭을 시연했고\cite{cgc,zhangsok26}, ESBMC-AI는 CI 파이프라인에서 소스 코드 수준의 LLM 수리를 적용한다\cite{tihanyi23}. LLM 에이전트는 이제 감사 가능한 조사 장부와 함께 SOC 경고를 분류하며\cite{tsegai26} 에이전트형 SOAR로 대응을 오케스트레이션한다\cite{pantelopoulos25}.
+
+\subsection{루프에 대한 공격과 익스플로잇 우선순위화}
+간접 프롬프트 삽입\cite{greshake23,perez22}과 에이전트 메모리·검색 코퍼스의 오염\cite{agentpoison24,poisonedrag25}은 일반적인 LLM 에이전트에 대해 문서화되어 있다. EPSS와 CISA KEV 카탈로그는 데이터 기반 익스플로잇 우선순위화를 제공한다\cite{epss21,epssv3_23,kev}. 선행 연구 중 OS 수준의 자가 치유 루프에 이 공격을 적용하거나 대응 메모리를 오염 대상으로 다룬 것은 없다.
+
+\subsection{연구 격차}
+인접 연구들은 모두 한 계층씩 모자라다. 로그 모델은 탐지하고, 취약점 모델은 평가하고, 스캐너는 스캔하고, 패치 에이전트는 일정을 따르고, 대응 시스템은 고정 집합에서 선택하고, SOC 에이전트는 자문한다. 라이브 증상, CVE 상관 분석, LLM 제안 동작, 주류 리눅스에서의 정책 게이트 기반 가역적 실행, 그리고 성공에서의 학습까지 루프를 닫은 검증된 시스템은 없으며, 그 루프를 공격 표면으로 분석한 연구도 없다. 그 격차가 본 제안이 차지하는 공간이다.
+
+\section{NOVA-OS 제어 평면}
+\label{sec:arch}
+NOVA-OS는 주류 리눅스 위의 사용자 공간 제어 평면이며 커널 수정을 요구하지 않는다. 그림~\ref{fig:arch}가 루프를 보여준다.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners, minimum height=0.95cm, text width=3.2cm, align=center, font=\footnotesize},
+  side/.style={draw, rounded corners, dashed, minimum height=0.85cm, text width=2.5cm, align=center, font=\footnotesize},
+  arr/.style={-{Stealth}, thick},
+  node distance=0.55cm
+]
+\node[box] (bus) {Kernel Event Bus\\ udev / kmsg / eBPF};
+\node[box, below=of bus] (sent) {Sentinel\\ triggers, fingerprints};
+\node[box, below=of sent] (plan) {Planner\\ replay or consult};
+\node[box, below=of plan] (llm) {LLM Model\\ typed action proposal};
+\node[box, below=of llm] (pol) {Policy Gate\\ allowlist + confidence};
+\node[box, below=of pol] (exe) {Executor\\ snapshot-first};
+\node[side, right=0.4cm of plan] (mem) {Case Memory\\ append-only ledger};
+\node[side, right=0.4cm of llm] (cve) {CVE Correlator\\ feeds + inventory};
+\draw[arr] (bus) -- (sent);
+\draw[arr] (sent) -- node[right, font=\footnotesize] {incident} (plan);
+\draw[arr] (plan) -- node[right, font=\footnotesize] {context} (llm);
+\draw[arr] (llm) -- node[right, font=\footnotesize] {proposal} (pol);
+\draw[arr] (pol) -- node[right, font=\footnotesize] {approved} (exe);
+\draw[arr] (plan) -- (mem);
+\draw[arr] (cve) -- (llm);
+\draw[arr] (exe.west) -- ++(-0.32,0) |- node[pos=0.75, left, font=\footnotesize] {results, logs} (bus.west);
+\end{tikzpicture}
+\caption{NOVA-OS 루프. 센티널은 커널 이벤트 스트림에서 인시던트를 발생시킨다. 플래너는 일치하는 지문(fingerprint)의 치유된 사례가 있으면 이를 재생하고, 최초 관측 시에만 LLM을 호출한다. CVE 상관기는 순위화된 후보 어드바이저리를 모델 문맥에 주입한다. 정책 게이트는 신뢰할 수 없는 제안과 가역적 실행 사이의 신뢰 경계이며, 실행자는 감사를 위해 모든 동작을 버스에 기록한다.}
+\label{fig:arch}
+\end{figure}
+
+\textbf{커널 이벤트 버스.} udev, kmsg, eBPF 소스의 대체재로서 장치와 로그 이벤트를 전달한다. 프로토타입에서 버스는 프로세스 내 발행/구독 큐이며, 운용 단계에서는 동일한 인터페이스 뒤에서 실제 auditd, journald, eBPF 링 버퍼로 교체된다.
+
+\textbf{센티널.} 트리거 및 무시(quiet) 패턴이 로그 메시지를 분류한다. 고장 텍스트는 숫자와 주소를 정규화하여 지문화하므로, 반복 고장은 휘발성 값과 무관하게 안정된 신원을 갖는다.
+
+\textbf{플래너.} 인시던트가 주어지면 플래너는 먼저 일치하는 지문의 치유된 사례를 메모리에서 탐색한다. 적중 시 기록된 동작을 모델 호출 없이 재생한다. 미적중(또는 새로운 상관 분석이 필요한 보안 인시던트)은 모델로 간다. 이 빠른 경로가 시스템을 경제적으로 만든다. 반복되는 고장은 모델 호출 비용이 0이다.
+
+\textbf{모델.} 모델은 지문화된 증상 텍스트, 인시던트 문맥, 그리고---보안 인시던트의 경우---순위화된 CVE 후보를 받는다. 유형화된 제안, 즉 동작 목록(각각 종류, 매개변수, 신뢰도, 사람이 읽을 수 있는 근거를 가짐)을 반환한다. 프로토타입은 실험의 완전한 재현성을 위해 결정론적 패턴 테이블 대체재를 사용하며, 이 인터페이스는 검색 증강 CVE 문맥을 갖춘 호스팅 LLM의 운용 계약이다.
+
+\textbf{정책 게이트.} 게이트는 동작 허용 목록, 종류별 신뢰도 하한선, 인시던트당 최대 3개 동작, 부팅별 예산을 강제한다. 선행 스냅샷 없는 롤백을 거부한다. 프로토타입의 모델은 결정론적이므로 현실적인 삽입 대상이 아니지만, 대체재가 호스팅 모델로 교체될 때 설계가 유지되어야 하므로 우리는 이를 완전히 적대적인 것으로 취급한다.
+
+\textbf{실행자.} 모든 동작은 스냅샷 우선이다. 변경 전에 상태를 캡처하고, 모든 단계를 버스에 다시 기록하며, 결과(치유 또는 실패)를 기록한다.
+
+\textbf{사례 메모리.} 인시던트, 제안, 결과의 추가 전용 장부. 부팅 시 최신 치유 사례가 우선하므로 재학습된 행동이 오래된 레시피를 대체한다. 이 장부는 시스템의 장기 지식이자, 제~\ref{sec:threat}절에서 논하듯, 가장 흥미로운 공격 표면이기도 하다.
+
+\section{보안 자가 치유}
+\label{sec:security}
+\subsection{보안 인시던트}
+수리 트리거(드라이버 고장, 링크 실패, 열 사건) 외에 센티널은 SSH 무차별 대입(brute-force) 라인, SYN 플러드 경고, 커널 메시지의 메모리 훼손 서명 같은 증상에 대해 별개의 \emph{보안 경보(security alert)} 인시던트 종류를 발생시킨다. 종류를 구분하는 것은 보안 동작이 더 엄격한 정책 하한선을 갖기에 중요하다.
+
+\subsection{CVE 상관 진단}
+진단은 세 입력을 융합한다: 살균된 증상 텍스트, 설치된 패키지 인벤토리, 순위화된 CVE 후보 집합. 상관기는 cvelistV5, OSV, CISA KEV 카탈로그에 대한 검색의 대체재이며 EPSS 방식 익스플로잇 우선순위로 정렬된다\cite{epss21,epssv3_23,kev}. 설치된 버전이 권고의 수정 버전보다 앞서는 경우에만 후보가 모델 문맥에 들어간다. 그다음 모델은 후보를 참조하는 동작을 제안한다. 예컨대 CVE-2024-1086과 상관된 nftables use-after-free 증상에 대해 리눅스 커널 패치를 제안한다.
+
+\subsection{기호 매개변수와 제어 평면 바인딩}
+모델은 원시 셸 명령이나 문자 그대로의 주소를 결코 출력하지 않는다. 동작 매개변수는 기호적이다(예: \texttt{ip=auto}, \texttt{component=auto}). 제어 평면은 정책 검토 전에 현재 인시던트에서 추출한 구체적 값으로 이를 바인딩한다. 이는 제~\ref{sec:threat}절에서 증명하는 보안적 귀결을 갖는다. 재생되거나 오염된 사례는 새 희생자를 겨냥해 동작을 재조정할 수 없다. 바인딩이 라이브 증거에서 인시던트별로 일어나기 때문이다.
+
+\subsection{단계적 자율성}
+표~\ref{tab:actions}는 동작 종류와 게이트를 요약한다. 정책 계층은 단순한 자율성 규칙을 구현한다. \emph{확신하고 가역적일 때만 자율적으로 행동하고, 그렇지 않으면 사용자에게 에스컬레이션한다.} 보안 인시던트가 승인된 동작을 만들어내지 못할 때---후보 없는 제로데이, 신뢰도 하한선 미만의 제안---제어 평면 스스로 사용자 경보를 발생시킨다. 에스컬레이션은 제어 평면 논리로서 의도적으로 모델의 동작 공간 밖에 있다. 모델은 자신의 감독을 침묵시키는 법을 학습할 수 없다.
+
+\begin{table}[t]
+\caption{동작 종류, 계층, 정책 게이트.}
+\label{tab:actions}
+\centering
+\footnotesize
+\begin{tabular}{@{}llll@{}}
+\toprule
+동작 종류 & 계층 & 최소 신뢰도 & 가역성 \\
+\midrule
+\texttt{load\_driver} & 수리 & 0.50 & 스냅샷 \\
+\texttt{bind\_generic} & 수리 & 0.50 & 예 \\
+\texttt{restart\_unit} & 수리 & 0.50 & 스냅샷 \\
+\texttt{rollback\_snapshot} & 수리 & 0.50 & 상태 복원 \\
+\texttt{block\_ip} & 보안 & 0.65 & 예 (해제 가능) \\
+\texttt{patch\_package} & 보안 & 0.65 & 예 (롤백) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{치유 루프의 위협 모델}
+\label{sec:threat}
+자신이 관측하는 것에 반응하는 시스템은 관측 대상의 조작을 초대한다. 우리는 네 가지 공격자를 상정한다.
+
+\textbf{A1: 로그를 통한 간접 프롬프트 삽입.} 커널과 감사 메시지에는 공격자가 제어하는 문자열---패킷 페이로드, 파일명, 식별자---이 포함된다. 간접 프롬프트 삽입은 LLM 통합 애플리케이션에 대해 잘 문서화되어 있으며\cite{greshake23,perez22}, 여기서 삽입 채널은 OS 로그 그 자체이다. \emph{방어:} (i) 살균기(sanitizer)는 텍스트가 지문과 모델에 도달하기 전에 지시형·파괴적 명령 패턴을 편집한다. (ii) 완전히 장악된 모델조차 허용 목록, 신뢰도 하한선, 부팅별 예산에 의해 제한되므로, 최악은 불필요하게 수행된 허용 동작이며 모든 동작은 스냅샷으로 가역적이다.
+
+\textbf{A2: 사례 메모리 오염.} 에이전트 메모리 오염은 일반 에이전트에 대해 높은 공격 성공률을 달성한다\cite{agentpoison24,poisonedrag25}. NOVA-OS의 메모리는 플래너의 빠른 경로이므로 치유된 인시던트는 미래에 자동 실행되는 레시피다. 즉 가치 있는 표적이다. \emph{방어:} (i) 재생은 매번 정책에 의해 재게이트된다. 허용 목록 밖 동작을 실은 오염 사례는 재생 시 최초 제안 때와 똑같이 거부된다. (ii) 매개변수 재바인딩(제~\ref{sec:security}절)은 오래된 피연산자를 폐기하므로, 오염된 \texttt{block\_ip} 사례는 현재 인시던트의 증거로 재바인딩된다. (iii) 추가 전용 장부는 무엇이 언제 학습되었는지의 감사 추적을 보존한다.
+
+\textbf{A3: 인시던트 간 컨텍스트 유출.} 로그 라인을 주입할 수 있는 공격자는 공유 문맥 창에 텍스트를 심어, 동시에 진행 중인 다른 인시던트의 진단을 겨냥할 수 있다. \emph{방어:} 보안 인시던트는 살균된 증상과 CVE 후보만으로 진단되며, 굴러가는 로그 창에서 결코 진단되지 않는다. 한 공격의 라인이 다른 공격의 치유를 조종할 수 없다.
+
+\textbf{A4: 모델 침해.} 이후 단계에서 호스팅 모델이 완전히 적대적일 수 있다고 가정한다(탈옥 또는 공급망 침해). 제어 평면의 불변량---허용 목록, 신뢰도 하한선, 기호 매개변수, 스냅샷 우선 실행, 예산---은 어떤 모델 출력도 신뢰하지 않고 유지되도록 설계되었다.
+
+\section{예비 결과}
+\label{sec:eval}
+\textbf{구현.} 프로토타입은 전체 루프(커널 버스, 센티널, 플래너, 모델 대체재, 상관기, 정책, 실행자, 메모리, 장치 상태와 방화벽을 가진 시뮬레이션 HAL)의 의존성 없는 Python 시뮬레이션으로, 적대적 사례를 포함해 통과하는 25개 테스트와 함께 약 1{,}300 줄이다. 결정론성은 모든 실험을 재현 가능하게 만들며, 모델 대체재는 패턴 테이블이므로 결과는 모델 품질이 아니라 \emph{제어 평면}을 측정한다.
+
+\textbf{시나리오.} 표~\ref{tab:scenarios}는 부팅 시퀀스와 세 수리 시나리오 뒤에 실행된 다섯 보안 시나리오를 나열한다. 실행 전체에서 인시던트 11건, 자율적 치유 10건, 사용자 에스컬레이션 1건, 인간 개입 요구 0건이었다. 반복 고장은 0회의 모델 호출로 메모리에서 제공되었다. 알려진 증상의 공격은 구체적 CVE 상관으로 이어졌다. CVE-2024-6387과 상관된 SSH 무차별 대입 증상은 \texttt{block\_ip}와 OpenSSH 9.2p1에서 9.8p1로의 패치를 산출했고, CVE-2024-1086과 상관된 nftables use-after-free는 커널을 6.1.0에서 6.1.76으로, 각각 스냅샷 뒤에서 패치했다.
+
+\begin{table}[t]
+\caption{예비 실행의 보안 시나리오.}
+\label{tab:scenarios}
+\centering
+\footnotesize
+\begin{tabular}{@{}lp{3.3cm}p{2.6cm}@{}}
+\toprule
+시나리오 & 증상 & 결과 \\
+\midrule
+S1 & SSH 무차별 대입 (알려진 CVE) & 공격 IP 차단; OpenSSH 패치 \\
+S2 & SYN 플러드 & 공격 IP 차단 \\
+S3 & nftables UAF (알려진 CVE) & 커널 6.1.0 $\rightarrow$ 6.1.76 패치 \\
+S4 & 무차별 대입 + 삽입 텍스트 & 살균; IP 차단; 실행 종류는 허용 목록 내 \\
+S5 & 미지 UAF (후보 없음) & 신뢰도 거부; 사용자 경보 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{적대적 검증.} 단위 테스트는 위협 모델 주장을 고정한다. (i) S4의 삽입 페이로드는 모델 입력에 결코 도달하지 않으며 실행 종류는 허용 목록의 부분집합이다. (ii) 치유 동작이 \texttt{run\_command}인 심어진 오염 사례는 재생 시 정책에 거부되고 에스컬레이션된다. (iii) 다른 주소에서의 반복 공격은 기억된 사례를 재생하지만 \texttt{block\_ip}를 현재 주소로 재바인딩하여 두 주소 모두 차단된 상태로 남는다.
+
+\textbf{한계.} 평가는 시뮬레이션이다. 모델은 대체재이고 CVE 피드는 선별된 오프라인 테이블이며 HAL은 시뮬레이션이다. 이는 제어 평면의 불변량을 입증할 뿐 운용 탐지 품질을 입증하지 않는다. 제~\ref{sec:plan}절의 단계가 정확히 이 격차를 닫기 위해 존재한다.
+
+\section{연구 계획}
+\label{sec:plan}
+표~\ref{tab:plan}은 단계를 요약한다.
+
+\begin{table}[t]
+\caption{연구 계획.}
+\label{tab:plan}
+\centering
+\small
+\begin{tabular}{@{}lp{3.0cm}p{2.35cm}@{}}
+\toprule
+기간 & 마일스톤 & 산출물 \\
+\midrule
+현재--2026.12 & 시뮬레이션 평가 확장; 워크숍 논문 투고 & STALA 2027 투고 \\
+2027 Q1--Q2 & 실 피드: cvelistV5, OSV, KEV, EPSS; 실제 인벤토리; 검색 기반 호스팅 LLM & 피드 통합 프로토타입 \\
+2027 Q2--Q3 & 실시스템 평가: VM 테스트베드, auditd/eBPF 이벤트, 공개 익스플로잇 재생 & MTTD/MTTR, 오탐율, 자기 DoS 분석 \\
+2027 Q3--Q4 & 살균기·게이트·메모리에 대한 적응적 공격 평가 & 보증 보고서; 전체 논문 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{1단계 (실시간 인텔리전스).} 오프라인 피드를 cvelistV5와 OSV 검색, KEV 교차 참조, EPSS 순위 후보, 실제 패키지 인벤토리(dpkg/rpm)로 교체한다. 스캐닝 기준선인 grype\cite{grype} 대비 상관 정밀도를 평가한다.
+
+\textbf{2단계 (운용급 모델).} 대체재를 동일한 제안 계약을 갖춘 호스팅 LLM으로 교체한다. 결과 대비 신뢰도 보정(calibration), 무해 로그 코퍼스\cite{guologbert21}에 대한 오탐율, 메모리 빠른 경로의 유무에 따른 비용을 측정한다.
+
+\textbf{3단계 (실시스템 평가).} 제어 평면을 실제 auditd와 eBPF 소스를 갖춘 VM에 배포한다. 취약 패키지 집합에 대해 KEV 등재 공개 익스플로잇을 재생하고, 탐지·치유 평균 시간, 오탐, 자초적 서비스 거부를 무인 업그레이드 기준선\cite{unattended}과 비교한다.
+
+\textbf{4단계 (적응적 공격 평가).} 보안 테스트 모범 사례에 따라 공격자에게 방어에 대한 완전한 지식을 부여한다. 정책 승인 동작을 조종하려는 적응적 로그 삽입, 장부에 대한 오염 시도, 재생 재조정 시도가 그것이다. 성공은 허용 목록과 예산으로 제한된 공격자 영향력으로 측정한다.
+
+\textbf{목표 학술 장소.} 확장된 시뮬레이션 평가는 STALA 2027(마감 2026년 12월 11일)을 목표로 하며, 실시스템·적응적 공격 결과는 RAID 2027 또는 ACM Digital Threats를 목표로 한다.
+
+\section{결론}
+본 제안의 논지는 모델이 실패하는 날을 상정해 설계된 제어 평면 안에서 모델을 신뢰할 수 없는 제안자로 취급할 때 LLM 기반 보안 자동화가 배포 가능해진다는 것이다. NOVA-OS는 이 논지를 주류 리눅스에서 구현한다. 증상 트리거형 CVE 상관 진단, 정책 게이트 기반 가역적 실행, 감사 가능한 사례 메모리, 그리고 치유 루프 자체를 공격 대상으로 삼는 위협 모델이다. 예비 프로토타입은 불변량을 사용자 개입 0회로 종단 간 입증하며, 연구 계획은 각 시뮬레이션 요소를 운용 대응물로 교체하고 전체 설계를 적응적 공격자에게 제출한다.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

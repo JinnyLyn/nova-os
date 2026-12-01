@@ -1,0 +1,12 @@
+[project]
+name = "nova-os"
+version = "0.1.0"
+description = "NOVA-OS self-healing OS control-plane simulation (AI-native driver install + log-driven self-repair)"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

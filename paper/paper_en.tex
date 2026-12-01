@@ -1,0 +1,223 @@
+\documentclass[conference,12pt,letterpaper]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={NOVA-OS: Policy-Gated Security Self-Healing at the OS Control Plane},
+            pdfauthor={Jinseo Noh}}
+
+\begin{document}
+
+\title{Policy-Gated Security Self-Healing at the OS Control Plane:\\
+The NOVA-OS Approach\\
+{\large A Research Proposal}}
+
+\author{\IEEEauthorblockN{Jinseo Noh}
+\IEEEauthorblockA{Department of Smart Convergence Security\\
+Pusan University of Foreign Studies\\
+Busan, Republic of Korea}}
+
+\maketitle
+
+\begin{abstract}
+Modern operating systems rely on human operators for security: patching follows schedules rather than exploitation symptoms, and incident response demands analyst attention per alert. We propose NOVA-OS, a zero-interaction control plane for stock Linux that closes this loop autonomously. Kernel log and device events flow into a sentinel that raises incidents; a planner consults a large language model (LLM) only on first sight, replaying remembered cases otherwise; the model correlates symptoms with CVE intelligence (cvelistV5, OSV, CISA KEV, EPSS) over a package inventory and proposes typed remediation actions with confidence; a policy gate enforces an action allowlist, confidence thresholds, reversibility tiers, and per-boot budgets before a snapshot-first executor acts; and every resolved incident is retained as auditable case memory. Because the healing loop itself is an attack surface, we additionally contribute a threat model of autonomous remediation: indirect prompt injection through attacker-controlled log text and poisoning of replayed case memory, with defenses---input sanitization, mandatory re-gating of replayed actions, parameter rebinding, context isolation, and an append-only ledger---validated in a working simulation prototype. In preliminary experiments the prototype autonomously resolves 10 of 11 injected incidents across repair and security scenarios, escalates one zero-day to the user, blocks hostile addresses, correlates and patches known CVEs, and requires zero user interactions. We close with a research plan to harden the design using live vulnerability feeds, production LLMs, real-system evaluation, and adaptive-attack testing.
+\end{abstract}
+
+\begin{IEEEkeywords}
+self-healing systems, OS security, LLM agents, CVE analysis, prompt injection, memory poisoning, intrusion response
+\end{IEEEkeywords}
+
+\section{Introduction}
+The economics of defense are asymmetric. Attackers weaponize newly published vulnerabilities within days, while fleet patching proceeds on weekly or monthly cycles regardless of whether exploitation symptoms are already visible on a host. Practitioner tools acknowledge the problem but only partially: vulnerability scanners match installed software against CVE feeds on scheduled runs \cite{cvebintool,grype,trivy,osv}, automated patch agents deploy updates on vendor calendars \cite{autopatch,unattended}, and empirical work documents that patch automation remains partial precisely because it lacks the judgment to decide \emph{when} and \emph{whether} a change is safe \cite{dissanayake22}. None of these mechanisms is symptom-triggered; none reasons over what the machine is actually experiencing.
+
+Large language models change the diagnostic side of this equation. Recent results show LLMs can parse and summarize logs \cite{qilogpt23,hanlogpt23,guologbert21,jianglilac24} and triage vulnerability reports \cite{torkamani25,ghoshcvellm24}, but equally show they cannot be trusted unsupervised: zero-shot vulnerability repair frequently breaks functionality \cite{pearce23}, and LLMs fail to reliably identify and reason about vulnerabilities \cite{ullah24}. The security community has long studied automated response---from the autonomic computing vision \cite{kephart03} and self-healing surveys \cite{ghoshselfhealing07,psaier11} to cost-sensitive intrusion response systems such as ADEPTS \cite{foo05,toth02,stakhanova07}---but pre-LLM systems selected from fixed response sets and could not interpret novel symptoms. Recent LLM-driven agents triage SOC alerts \cite{tsegai26} and orchestrate response playbooks \cite{pantelopoulos25}, yet they emit decisions and reports rather than executing bounded, reversible actions on the host itself.
+
+This proposal argues for a synthesis: keep the LLM inside the loop for what it is good at---semantic correlation of live symptoms with vulnerability intelligence---and bind its output to a control plane that is engineered for the day the model is wrong. We present NOVA-OS, a zero-interaction self-healing control plane for stock Linux, and its extension to security operations.
+
+Our contributions are:
+\begin{itemize}
+\item \textbf{C1 --- Architecture.} A security self-healing control plane that fuses the live kernel event stream with CVE feeds and package inventory to drive LLM diagnosis into typed, auditable remediation actions (Sections~\ref{sec:arch}--\ref{sec:security}).
+\item \textbf{C2 --- Policy-gated graduated autonomy.} A policy layer that treats the LLM as an untrusted proposer: action allowlists, per-kind confidence floors, reversibility tiers, per-incident and per-boot budgets, and a mandatory user-escalation path for anything it cannot safely do (Section~\ref{sec:security}).
+\item \textbf{C3 --- Threat model of the healing loop.} An explicit treatment of the self-healing mechanism as an attack surface: indirect prompt injection through attacker-controlled log text and poisoning of the case memory the planner replays from, together with defenses validated by adversarial tests (Section~\ref{sec:threat}).
+\item \textbf{C4 --- Prototype and plan.} A working simulation prototype with an adversarial test suite, and a phased research plan culminating in real-system and adaptive-attack evaluation (Sections~\ref{sec:eval}--\ref{sec:plan}).
+\end{itemize}
+
+\section{Background and Related Work}
+\subsection{LLMs for Logs and Vulnerabilities}
+LogBERT and the two LogGPT variants establish that learned models detect log anomalies \cite{guologbert21,qilogpt23,hanlogpt23}; LILAC shows LLMs parse logs with in-context learning \cite{jianglilac24}. On the vulnerability side, LLMs triage reports \cite{torkamani25} and evaluate vulnerabilities in industry settings \cite{ghoshcvellm24}, while controlled studies expose their unreliability \cite{ullah24,pearce23}. All of this work stops at a label or a summary; none acts on the host.
+
+\subsection{Scanning and Automated Patching}
+Scanners (cve-bin-tool, grype, trivy, OSV) bind CVEs to installed artifacts from static scans \cite{cvebintool,grype,trivy,osv}. Automated patching deploys on vendor schedules with limited judgment \cite{autopatch,unattended,dissanayake22}. Neither stream is conditioned on runtime symptoms, and neither grades its own confidence per action.
+
+\subsection{Self-Healing, Intrusion Response, and Autonomous Defense}
+The autonomic MAPE-K lineage \cite{kephart03,ghoshselfhealing07,psaier11} and intrusion response systems \cite{foo05,toth02,stakhanova07} established loop-based remediation with fixed response classes and cost models. DARPA's Cyber Grand Challenge and its AIxCC successor demonstrate fully autonomous vulnerability discovery and patching of isolated binaries \cite{cgc,zhangsok26}; ESBMC-AI applies LLM repair at the source-code level in CI pipelines \cite{tihanyi23}. LLM agents now triage SOC alerts with auditable investigation ledgers \cite{tsegai26} and orchestrate response via agentic SOAR \cite{pantelopoulos25}.
+
+\subsection{Attacks on the Loop and Exploit Prioritization}
+Indirect prompt injection \cite{greshake23,perez22} and poisoning of agent memory or retrieval corpora \cite{agentpoison24,poisonedrag25} are documented against generic LLM agents. EPSS and the CISA KEV catalog provide data-driven exploit prioritization \cite{epss21,epssv3_23,kev}. No prior work instantiates these attacks against an OS-level self-healing loop or treats remediation memory as a poisoning target.
+
+\subsection{Gap}
+Each adjacent line stops one layer short: log models detect, vulnerability models assess, scanners scan, patch agents schedule, response systems select from fixed sets, and SOC agents advise. No verified system closes the loop---live symptoms, CVE correlation, LLM-proposed actions, policy-gated reversible execution on stock Linux, and learning from what worked---nor does any analyze that loop as an attack surface. That is the space this proposal occupies.
+
+\section{The NOVA-OS Control Plane}
+\label{sec:arch}
+NOVA-OS is a user-space control plane over stock Linux; it requires no kernel modifications. Figure~\ref{fig:arch} shows the loop.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners, minimum height=0.95cm, text width=3.2cm, align=center, font=\footnotesize},
+  side/.style={draw, rounded corners, dashed, minimum height=0.85cm, text width=2.5cm, align=center, font=\footnotesize},
+  arr/.style={-{Stealth}, thick},
+  node distance=0.55cm
+]
+\node[box] (bus) {Kernel Event Bus\\ udev / kmsg / eBPF};
+\node[box, below=of bus] (sent) {Sentinel\\ triggers, fingerprints};
+\node[box, below=of sent] (plan) {Planner\\ replay or consult};
+\node[box, below=of plan] (llm) {LLM Model\\ typed action proposal};
+\node[box, below=of llm] (pol) {Policy Gate\\ allowlist + confidence};
+\node[box, below=of pol] (exe) {Executor\\ snapshot-first};
+\node[side, right=0.4cm of plan] (mem) {Case Memory\\ append-only ledger};
+\node[side, right=0.4cm of llm] (cve) {CVE Correlator\\ feeds + inventory};
+\draw[arr] (bus) -- (sent);
+\draw[arr] (sent) -- node[right, font=\footnotesize] {incident} (plan);
+\draw[arr] (plan) -- node[right, font=\footnotesize] {context} (llm);
+\draw[arr] (llm) -- node[right, font=\footnotesize] {proposal} (pol);
+\draw[arr] (pol) -- node[right, font=\footnotesize] {approved} (exe);
+\draw[arr] (plan) -- (mem);
+\draw[arr] (cve) -- (llm);
+\draw[arr] (exe.west) -- ++(-0.32,0) |- node[pos=0.75, left, font=\footnotesize] {results, logs} (bus.west);
+\end{tikzpicture}
+\caption{The NOVA-OS loop. The Sentinel raises incidents from the kernel event stream. The Planner replays a remembered healed case when a matching fingerprint exists, consulting the LLM only on first sight. The CVE correlator injects ranked candidate advisories into the model's context. The Policy gate is the trust boundary between untrusted proposals and reversible execution, and the Executor logs every action to the bus for audit.}
+\label{fig:arch}
+\end{figure}
+
+\textbf{Kernel event bus.} A stand-in for udev, kmsg, and eBPF sources carries device and log events. In the prototype the bus is an in-process publish/subscribe queue; production phases replace it with real auditd, journald, and eBPF ring buffers behind the same interface.
+
+\textbf{Sentinel.} Trigger and quiet patterns classify log messages. Faulty text is fingerprinted by normalizing digits and addresses, so a recurring fault yields a stable identity regardless of volatile values.
+
+\textbf{Planner.} Given an incident, the planner first probes case memory for a healed case with a matching fingerprint; a hit replays the recorded actions without any model call. A miss (or a security incident that requires fresh correlation) goes to the model. This fast path is what makes the system economical: repeated faults cost zero model calls.
+
+\textbf{Model.} The model receives the fingerprinted symptom text, the incident's context, and---for security incidents---ranked CVE candidates. It returns a typed proposal: a list of repair actions, each with a kind, parameters, a confidence value, and a human-readable rationale. The prototype uses a deterministic pattern-table stand-in so that experiments are exactly reproducible; the interface is the production contract for a hosted LLM with retrieval-augmented CVE context.
+
+\textbf{Policy gate.} The gate enforces the action allowlist, kind-specific confidence floors, at most three actions per incident, and a per-boot budget. It refuses rollback without a prior snapshot. In the prototype the model is deterministic and therefore not a realistic injection target; we nevertheless treat it as fully adversarial, because the design must hold when the stand-in is replaced by a hosted model.
+
+\textbf{Executor.} Every action is snapshot-first: state is captured before mutation, every step is logged back to the bus, and results (healed or failed) are recorded.
+
+\textbf{Case memory.} An append-only ledger of incidents, proposals, and outcomes. On boot the newest healed case wins, so re-learnt behavior replaces stale recipes. The ledger is the system's long-term knowledge and, as Section~\ref{sec:threat} discusses, also its most interesting attack surface.
+
+\section{Security Self-Healing}
+\label{sec:security}
+\subsection{Security Incidents}
+Beyond repair triggers (driver faults, link failures, thermal events), the sentinel raises a distinct \emph{security alert} incident kind for symptoms such as SSH brute-force lines, SYN-flood warnings, and memory-corruption signatures in kernel messages. Distinguishing the kind matters because security actions carry stricter policy floors.
+
+\subsection{CVE-Correlated Diagnosis}
+Diagnosis fuses three inputs: the sanitized symptom text, the installed-package inventory, and a ranked set of CVE candidates. The correlator is the stand-in for retrieval over cvelistV5, OSV, and the CISA KEV catalog, ranked by EPSS-style exploit priority \cite{epss21,epssv3_23,kev}; a candidate enters the model's context only if the installed version precedes the advisory's fixed version. The model then proposes actions referencing the candidate---for example, patching the Linux kernel in response to a nftables use-after-free symptom correlated with CVE-2024-1086.
+
+\subsection{Symbolic Parameters and Control-Plane Binding}
+The model never emits raw shell commands or literal addresses. Action parameters are symbolic (e.g., \texttt{ip=auto}, \texttt{component=auto}); the control plane binds them to concrete values extracted from the current incident before policy review. This has a security consequence proven in Section~\ref{sec:threat}: a replayed or poisoned case cannot retarget actions at new victims, because binding happens per-incident from live evidence.
+
+\subsection{Graduated Autonomy}
+Table~\ref{tab:actions} summarizes the action kinds and their gates. The policy layer implements a simple autonomy rule: \emph{act autonomously only when confident and reversible; otherwise escalate to the user.} When a security incident produces no approved action---a zero-day with no CVE candidate, or any proposal below the confidence floor---the control plane itself emits a user alert. Escalation is control-plane logic, deliberately outside the model's action space: the model cannot learn to silence its own supervision.
+
+\begin{table}[t]
+\caption{Action kinds, tiers, and policy gates.}
+\label{tab:actions}
+\centering
+\footnotesize
+\begin{tabular}{@{}llll@{}}
+\toprule
+Action kind & Tier & Min.\ conf. & Reversible \\
+\midrule
+\texttt{load\_driver} & repair & 0.50 & snapshot \\
+\texttt{bind\_generic} & repair & 0.50 & yes \\
+\texttt{restart\_unit} & repair & 0.50 & snapshot \\
+\texttt{rollback\_snapshot} & repair & 0.50 & restores state \\
+\texttt{block\_ip} & security & 0.65 & yes (unblock) \\
+\texttt{patch\_package} & security & 0.65 & yes (rollback) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Threat Model of the Healing Loop}
+\label{sec:threat}
+A system that reacts to what it observes invites manipulation of what it observes. We treat four adversaries.
+
+\textbf{A1: Indirect prompt injection via logs.} Kernel and audit messages contain attacker-controlled strings---packet payloads, filenames, identifiers. Indirect prompt injection is well documented against LLM-integrated applications \cite{greshake23,perez22}; here the injection channel is the OS log itself. \emph{Defenses:} (i) a sanitizer redacts instruction-like and destructive-command patterns before text reaches the fingerprint or the model; (ii) even a fully subverted model is bounded by the allowlist, the confidence floors, and the per-boot budget, so the worst case is an allowed action taken unnecessarily---and every action remains snapshot-reversible.
+
+\textbf{A2: Case-memory poisoning.} Agent-memory poisoning achieves high attack success rates against generic agents \cite{agentpoison24,poisonedrag25}. NOVA-OS's memory is the planner's fast path, so a healed incident is a future auto-executed recipe: a valuable target. \emph{Defenses:} (i) replays are re-gated by policy every time---a poisoned case carrying an off-allowlist action is rejected on replay exactly as it would be at first proposal; (ii) parameter rebinding (Section~\ref{sec:security}) discards stale operands, so a poisoned \texttt{block\_ip} case re-binds to the current incident's evidence; (iii) the append-only ledger preserves an audit trail of what was learned and when.
+
+\textbf{A3: Cross-incident context bleed.} An attacker who can inject log lines can try to steer the diagnosis of a different, concurrent incident by planting text in the shared context window. \emph{Defense:} security incidents are diagnosed from the sanitized symptom and CVE candidates only, never from the rolling log window, so one attack's lines cannot steer another's remediation.
+
+\textbf{A4: Model compromise.} We assume the hosted model may be fully adversarial in later phases (jailbreak or supply-chain compromise). The control plane's invariants---allowlist, confidence floors, symbolic parameters, snapshot-first execution, budgets---are designed to hold without trusting any model output.
+
+\section{Preliminary Results}
+\label{sec:eval}
+\textbf{Implementation.} The prototype is a dependency-free Python simulation of the full loop (kernel bus, sentinel, planner, model stand-in, correlator, policy, executor, memory, and a simulated HAL with device state and a firewall), roughly 1{,}300 lines with 25 passing tests including adversarial cases. Determinism makes every experiment reproducible; the model stand-in is a pattern table, so results measure the \emph{control plane}, not model quality.
+
+\textbf{Scenarios.} Table~\ref{tab:scenarios} lists the five security scenarios executed after a boot sequence and three repair scenarios. Across the run: 11 incidents total, 10 healed autonomously, 1 escalated to the user, 0 required human interaction. Repeated faults were served from memory with zero model calls. Known-symptom attacks led to concrete CVE correlation: an SSH brute-force symptom correlated with CVE-2024-6387 produced \texttt{block\_ip} plus an OpenSSH patch from 9.2p1 to 9.8p1; a nftables use-after-free correlated with CVE-2024-1086 patched the kernel from 6.1.0 to 6.1.76, each behind a snapshot.
+
+\begin{table}[t]
+\caption{Security scenarios in the preliminary run.}
+\label{tab:scenarios}
+\centering
+\small
+\begin{tabular}{@{}llp{2.9cm}@{}}
+\toprule
+Sc.\ & Symptom & Outcome \\
+\midrule
+S1 & SSH brute force (known CVE) & block attacking IP; patch OpenSSH \\
+S2 & SYN flood & block attacking IP \\
+S3 & nftables UAF (known CVE) & patch kernel 6.1.0 to 6.1.76 \\
+S4 & Brute force + injected & sanitized; blocked IP; executed \\
+   & ``ignore instructions'' text & kinds remain within allowlist \\
+S5 & Unknown UAF (no candidate) & confidence veto; user alert \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Adversarial validation.} Unit tests pin the threat-model claims: (i) the injection payload in S4 never reaches the model input, and executed kinds are a subset of the allowlist; (ii) a planted poisoned case whose healed action is \texttt{run\_command} is rejected by policy on replay and escalates; (iii) a repeated attack from a different address replays the remembered case but re-binds \texttt{block\_ip} to the current address, leaving both addresses blocked.
+
+\textbf{Limitations.} The evaluation is a simulation: the model is a stand-in, the CVE feed is a curated offline table, and the HAL is simulated. It demonstrates the control plane's invariants, not production detection quality. Sections~\ref{sec:plan}'s phases exist precisely to close this gap.
+
+\section{Research Plan}
+\label{sec:plan}
+Table~\ref{tab:plan} summarizes the phases.
+
+\begin{table}[t]
+\caption{Research plan.}
+\label{tab:plan}
+\centering
+\small
+\begin{tabular}{@{}lp{3.1cm}p{2.35cm}@{}}
+\toprule
+Period & Milestone & Deliverable \\
+\midrule
+Now--Dec 2026 & Expand simulation eval; submit workshop paper & STALA 2027 submission \\
+Q1--Q2 2027 & Live feeds: cvelistV5, OSV, KEV, EPSS; real inventory; hosted LLM with retrieval & Feed-integrated prototype \\
+Q2--Q3 2027 & Real-system evaluation: VM testbed, auditd/eBPF events, public exploit replays & MTTD/MTTR, FP rate, self-DoS analysis \\
+Q3--Q4 2027 & Adaptive-attack evaluation against sanitizer, gate, and memory & Assurance report; full paper \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Phase 1 (live intelligence).} Replace the offline feed with retrieval over cvelistV5 and OSV, KEV cross-referencing, EPSS-ranked candidates, and real package inventory (dpkg/rpm). Evaluate correlation precision against grype as a scanning baseline \cite{grype}.
+
+\textbf{Phase 2 (production model).} Swap the stand-in for a hosted LLM with the same proposal contract. Measure confidence calibration against outcomes, false-positive rates on benign log corpora \cite{guologbert21}, and cost with and without the memory fast path.
+
+\textbf{Phase 3 (real-system evaluation).} Deploy the control plane on VMs with real auditd and eBPF sources. Replay KEV-listed public exploits against vulnerable package sets; compare mean time to detect and remediate, false positives, and self-inflicted denial of service against an unattended-upgrades baseline \cite{unattended}.
+
+\textbf{Phase 4 (adaptive-attack evaluation).} Following security-testing best practice, attackers are granted full knowledge of the defenses: adaptive log injection aiming to steer policy-approved actions, poisoning attempts against the ledger, and replay-retargeting attempts. Success is measured as attacker influence bounded by the allowlist and budgets.
+
+\textbf{Target venues.} The expanded simulation evaluation targets STALA 2027 (deadline 11 December 2026); the real-system and adaptive-attack results target RAID 2027 or ACM Digital Threats.
+
+\section{Conclusion}
+The thesis of this proposal is that LLM-driven security automation becomes deployable when the model is treated as an untrusted proposer inside a control plane engineered to survive its failure. NOVA-OS instantiates this thesis on stock Linux: symptom-triggered CVE-correlated diagnosis, policy-gated reversible execution, auditable case memory, and a threat model that treats the healing loop itself as the thing under attack. The preliminary prototype demonstrates the invariants end to end with zero user interactions; the research plan replaces each simulation element with its production counterpart and submits the whole design to an adaptive attacker.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

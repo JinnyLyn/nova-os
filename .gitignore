@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Build/aux
+*.egg-info/
+dist/
+build/
+
+# Local scratch
+*.log
+memory-ledger*.json
